@@ -1,0 +1,580 @@
+# -*- coding: utf-8 -*-
+"""Ferramentas para processar fotos de NFC-e do RJ e gerar planilhas e PDFs."""
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import pandas as pd
+import tkinter as tk
+from pandas import DataFrame
+from playwright.sync_api import TimeoutError as PWTimeout
+from playwright.sync_api import BrowserContext, Page, sync_playwright
+from tkinter import Label, Toplevel, filedialog, messagebox
+
+# ---------------------------------------------------------------------------
+# Configuração de diretórios e constantes
+# ---------------------------------------------------------------------------
+
+CONSULTA_URL = "https://consultadfe.fazenda.rj.gov.br/consultaDFe/paginas/consultaChaveAcesso.faces"
+SUPPORTED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+
+if getattr(sys, "frozen", False):
+    ROOT_SAIDA = Path(sys.executable).parent
+else:
+    ROOT_SAIDA = Path(__file__).parent
+
+OUT_DIR = ROOT_SAIDA / "saida"
+PDF_DIR = OUT_DIR / "pdfs"
+OUT_XLSX = OUT_DIR / "notas.xlsx"
+STATE_PATH = ROOT_SAIDA / "state.json"
+LOG_FILE = ROOT_SAIDA / "log_de_processamento.txt"
+
+OUT_DIR.mkdir(exist_ok=True, parents=True)
+PDF_DIR.mkdir(exist_ok=True, parents=True)
+
+
+# ---------------------------------------------------------------------------
+# Utilidades
+# ---------------------------------------------------------------------------
+
+
+def log(message: str) -> None:
+    """Imprime e registra mensagens de log com timestamp."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = f"[{timestamp}] {message}"
+    print(entry, flush=True)
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as file:
+            file.write(entry + "\n")
+    except OSError as exc:  # pragma: no cover - falha de IO
+        print(f"Erro ao escrever no arquivo de log: {exc}")
+
+
+def read_images(img_dir: Path) -> List[Path]:
+    """Retorna as imagens suportadas em ``img_dir`` ordenadas pelo nome."""
+    if not img_dir.exists():
+        return []
+    files = [path for path in img_dir.iterdir() if path.suffix.lower() in SUPPORTED_IMAGE_EXTS and path.is_file()]
+    files.sort(key=lambda path: path.name.lower())
+    return files
+
+
+def safe_imread(path_like: Path) -> Optional[np.ndarray]:
+    """Lê imagens de maneira compatível com caminhos Unicode no Windows."""
+    try:
+        with path_like.open("rb") as file:
+            data = file.read()
+    except OSError:
+        return None
+    arr = np.frombuffer(data, dtype=np.uint8)
+    return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+
+
+def find_44_digits(payload: str) -> str:
+    """Retorna a primeira sequência de 44 dígitos encontrada em ``payload``."""
+    patterns = [
+        re.compile(r"\b(\d{44})\b"),
+        re.compile(r"chNFe=(\d{44})"),
+        re.compile(r"[?&]p=(\d{44})"),
+    ]
+    for pattern in patterns:
+        if match := pattern.search(payload):
+            return match.group(1)
+    digits = re.sub(r"\D", "", payload)
+    match = re.search(r"(\d{44})", digits)
+    return match.group(1) if match else ""
+
+
+# ---------------------------------------------------------------------------
+# Resultados intermediários
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ImageExtractionResult:
+    file_name: str
+    key: str
+    method: str
+    status: str
+
+    @property
+    def succeeded(self) -> bool:
+        return bool(self.key)
+
+
+# ---------------------------------------------------------------------------
+# Processamento de QR Codes
+# ---------------------------------------------------------------------------
+
+
+def extract_key_from_qr(image_path: Path) -> Tuple[str, str]:
+    """Tenta extrair a chave da NFC-e a partir do QR Code da imagem."""
+    image = safe_imread(image_path)
+    if image is None:
+        return "", "opencv_load_fail"
+
+    detector = cv2.QRCodeDetector()
+
+    def upscale(src: np.ndarray, factor: int = 2) -> np.ndarray:
+        height, width = src.shape[:2]
+        return cv2.resize(src, (width * factor, height * factor), interpolation=cv2.INTER_CUBIC)
+
+    def unsharp(src: np.ndarray) -> np.ndarray:
+        blur = cv2.GaussianBlur(src, (0, 0), 1.0)
+        return cv2.addWeighted(src, 1.6, blur, -0.6, 0)
+
+    def to_gray(src: np.ndarray) -> np.ndarray:
+        return cv2.cvtColor(src, cv2.COLOR_BGR2GRAY)
+
+    def apply_clahe(gray: np.ndarray) -> np.ndarray:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        return clahe.apply(gray)
+
+    def apply_threshold(gray: np.ndarray) -> np.ndarray:
+        return cv2.adaptiveThreshold(
+            gray,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            31,
+            3,
+        )
+
+    variants: Sequence[Tuple[str, np.ndarray]] = (
+        ("orig", image),
+        ("up2", upscale(image, 2)),
+        ("sharp_up2", unsharp(upscale(image, 2))),
+        ("gray", to_gray(image)),
+        ("clahe", apply_clahe(to_gray(image))),
+        ("thresh", apply_threshold(apply_clahe(to_gray(image)))),
+    )
+
+    def try_decode(arr: np.ndarray, tag: str) -> Tuple[str, str]:
+        try:
+            ok, payloads, _, _ = detector.detectAndDecodeMulti(arr)
+        except cv2.error:
+            ok = False
+            payloads = []
+        if ok and payloads:
+            for payload in payloads:
+                if payload and (key := find_44_digits(payload)):
+                    return key, f"multi:{tag}"
+        try:
+            payload, _, _ = detector.detectAndDecode(arr)
+        except cv2.error:
+            payload = ""
+        if payload and (key := find_44_digits(payload)):
+            return key, f"single:{tag}"
+        return "", ""
+
+    rotations = {
+        0: None,
+        90: cv2.ROTATE_90_CLOCKWISE,
+        180: cv2.ROTATE_180,
+        270: cv2.ROTATE_90_COUNTERCLOCKWISE,
+    }
+
+    for tag, variant in variants:
+        for angle, rotation_code in rotations.items():
+            candidate = variant if rotation_code is None else cv2.rotate(variant, rotation_code)
+            key, method = try_decode(candidate, f"{tag}_rot{angle}")
+            if key:
+                return key, method
+    return "", "qr_not_found"
+
+
+def extract_keys_from_images(images: Iterable[Path]) -> Tuple[List[str], List[ImageExtractionResult]]:
+    """Processa ``images`` e retorna as chaves extraídas e o relatório completo."""
+    keys: List[str] = []
+    results: List[ImageExtractionResult] = []
+
+    for image_path in images:
+        key, method = extract_key_from_qr(image_path)
+        status = "ok" if key else "falha"
+        result = ImageExtractionResult(image_path.name, key, method, status)
+        results.append(result)
+        if key:
+            keys.append(key)
+            log(f"  {image_path.name} → {key}  [{method}]")
+        else:
+            log(f"  {image_path.name} → NÃO ENCONTRADO")
+    return keys, results
+
+
+# ---------------------------------------------------------------------------
+# Consulta na SEFAZ RJ
+# ---------------------------------------------------------------------------
+
+
+def _resolve_browser_executable() -> Optional[str]:
+    if not getattr(sys, "frozen", False):
+        return None
+    base_path = Path(getattr(sys, "_MEIPASS", ROOT_SAIDA))
+    browser_path = base_path / "chromium-1124" / "chrome-win" / "chrome.exe"
+    if browser_path.exists():
+        log(f"Modo .EXE detectado. Usando navegador em: {browser_path}")
+        return str(browser_path)
+    log(f"!!! ERRO CRÍTICO: Navegador empacotado não encontrado em {browser_path}")
+    return None
+
+
+def _load_storage_state() -> Optional[dict]:
+    if not STATE_PATH.exists():
+        return None
+    try:
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        log(f"  ! Falha ao ler storage state: {exc}")
+        return None
+
+
+def _save_storage_state(context: BrowserContext) -> None:
+    try:
+        context.storage_state(path=str(STATE_PATH))
+    except Exception as exc:  # pragma: no cover - não crítico
+        log(f"  ! Falha ao salvar storage state: {exc}")
+
+
+def _navigate_to_form(page: Page) -> None:
+    page.goto(CONSULTA_URL, wait_until="domcontentloaded", timeout=60_000)
+    if "captcha" in page.content().lower():
+        log("Possível CAPTCHA detectado. O script tentará continuar...")
+        _save_storage_state(page.context)
+    page.get_by_label("Produção").check(timeout=5_000)
+
+
+def _fill_form(page: Page, key: str) -> None:
+    page.locator('input[id*="chave"]').fill(key)
+    page.get_by_role("button", name=re.compile("Consultar", re.I)).click()
+    page.wait_for_selector("text=Informações gerais da Nota", timeout=20_000)
+
+
+def _save_pdf(page: Page, index: int) -> None:
+    pdf_path = PDF_DIR / f"{index}.pdf"
+    try:
+        page.pdf(path=str(pdf_path), print_background=True, format="A4")
+        log(f"  → PDF salvo: {pdf_path.name}")
+    except Exception as exc:
+        log(f"  ! Falha ao salvar PDF: {exc}")
+
+
+def _default_record(key: str, error: Exception) -> dict:
+    return {
+        "Data": "ERRO",
+        "Cupom Fiscal": "",
+        "Descrição": str(error),
+        "CNPJ": "",
+        "Valor": "",
+        "Chave de Acesso": key,
+    }
+
+
+def scrape_with_playwright(keys: Sequence[str], headless: bool = True) -> DataFrame:
+    """Consulta as chaves, extrai campos e salva os PDFs correspondentes."""
+    executable_path = _resolve_browser_executable()
+    registros: List[dict] = []
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+            executable_path=executable_path,
+        )
+        storage_state = _load_storage_state()
+        context = browser.new_context(accept_downloads=True, storage_state=storage_state)
+        page = context.new_page()
+
+        for index, key in enumerate(keys, start=1):
+            log(f"Consultando chave {index}/{len(keys)}: {key} ...")
+            try:
+                _navigate_to_form(page)
+                _fill_form(page, key)
+                full_text = page.inner_text("body")
+                data = extract_fields(full_text, key)
+                registros.append(data)
+                log(
+                    "  → Extraído: Data={data} Cupom={cupom} Valor={valor}".format(
+                        data=data.get("Data", ""),
+                        cupom=data.get("Cupom Fiscal", ""),
+                        valor=data.get("Valor", ""),
+                    )
+                )
+                _save_pdf(page, index)
+            except (PWTimeout, Exception) as exc:  # pylint: disable=broad-except
+                log(f"!!! ERRO na consulta da chave {key}: {exc}")
+                registros.append(_default_record(key, exc))
+            finally:
+                time.sleep(random.uniform(2.5, 5.0))
+
+        _save_storage_state(context)
+        context.close()
+        browser.close()
+
+    return pd.DataFrame(
+        registros,
+        columns=["Data", "Cupom Fiscal", "Descrição", "CNPJ", "Valor", "Chave de Acesso"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Extração de dados da página
+# ---------------------------------------------------------------------------
+
+
+def _normalize_money(text: str) -> str:
+    cleaned = text.replace("R$", "").strip()
+    return re.sub(r"[^\d\.,]", "", cleaned)
+
+
+def extract_fields(page_text: str, chave_informada: str) -> dict:
+    """Extrai campos relevantes do HTML convertido em texto."""
+    data = ""
+    if match := re.search(r"(?:Emiss[aã]o|Data de Emiss[aã]o)\s*:\s*(\d{2}/\d{2}/\d{4})", page_text, re.IGNORECASE):
+        data = match.group(1)
+
+    cupom = ""
+    if match := re.search(r"N[uú]mero\s*:\s*([0-9]{3,})", page_text, re.IGNORECASE):
+        cupom = match.group(1)
+
+    cnpj = ""
+    if match := re.search(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b", page_text):
+        cnpj = match.group(0)
+
+    valor = ""
+    valor_patterns = [
+        r"Valor\s+a\s+pagar\s*R\$\s*: ?\s*([0-9\.,]+)",
+        r"Valor\s+pago\s*R\$\s*: ?\s*([0-9\.,]+)",
+        r"VALOR\s+TOTAL\s*R\$\s*: ?\s*([0-9\.,]+)",
+        r"Valor\s+L[ií]quido\s*R\$\s*: ?\s*([0-9\.,]+)",
+        r"TOTAL\s+GERAL\s*R\$\s*: ?\s*([0-9\.,]+)",
+        r"TOTAL\s*R\$\s*: ?\s*([0-9\.,]+)",
+    ]
+    for pattern in valor_patterns:
+        if match := re.search(pattern, page_text, re.IGNORECASE):
+            valor = _normalize_money(match.group(1))
+            break
+    if not valor:
+        log("   ! AVISO: O valor da nota fiscal não foi encontrado na página.")
+
+    descricao = ""
+    desc_patterns = [
+        r"DESCRIÇÃO>\s*([^\n]+?)\s*CNPJ",
+        r"(?:Emitente|Raz[aã]o Social)\s*[:\-]\s*([^\n]+)",
+        r"\b([A-Z][A-Z0-9\.\-&/ ]{6,})\s*\n\s*CNPJ",
+    ]
+    for pattern in desc_patterns:
+        if match := re.search(pattern, page_text, re.IGNORECASE):
+            descricao = re.sub(r"\s{2,}", " ", match.group(1).strip())
+            break
+
+    return {
+        "Data": data,
+        "Cupom Fiscal": cupom,
+        "Descrição": descricao,
+        "CNPJ": cnpj,
+        "Valor": valor,
+        "Chave de Acesso": chave_informada,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Agregação e formatação de resultados
+# ---------------------------------------------------------------------------
+
+
+def write_extraction_report(results: Sequence[ImageExtractionResult]) -> None:
+    report_df = pd.DataFrame(
+        [
+            {
+                "arquivo": result.file_name,
+                "chave": result.key,
+                "metodo": result.method,
+                "status": result.status,
+            }
+            for result in results
+        ]
+    )
+    report_df.to_excel(OUT_DIR / "relatorio_extracao.xlsx", index=False)
+    log("Relatório de extração de QR Codes salvo.")
+
+
+def parse_currency_to_decimal(value: str) -> Optional[Decimal]:
+    if not value:
+        return None
+    normalized = value.replace(".", "").replace(",", ".")
+    try:
+        return Decimal(normalized)
+    except (InvalidOperation, ValueError):
+        log(f"AVISO: Não foi possível converter o valor '{value}'.")
+        return None
+
+
+def sum_invoice_values(df: DataFrame, column: str = "Valor") -> Decimal:
+    total = Decimal("0")
+    if column not in df:
+        return total
+    for value in df[column]:
+        if isinstance(value, str):
+            parsed = parse_currency_to_decimal(value)
+            if parsed is not None:
+                total += parsed
+    return total
+
+
+def format_currency_br(value: Decimal) -> str:
+    quantized = value.quantize(Decimal("0.01"))
+    formatted = f"R$ {quantized:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return formatted
+
+
+def build_summary_message(
+    total_images: int,
+    processed_count: int,
+    total_value: Decimal,
+    failed_images: Sequence[str],
+) -> str:
+    summary_lines = [
+        "Trabalho concluído!",
+        "",
+        f"Das {total_images} imagens na pasta, {processed_count} notas foram processadas com sucesso.",
+        f"O valor total processado foi de {format_currency_br(total_value)}.",
+    ]
+    if failed_images:
+        failures = "\n - ".join(failed_images)
+        summary_lines.extend(
+            [
+                "",
+                f"As seguintes {len(failed_images)} imagens não puderam ser lidas (verifique a qualidade da foto):",
+                f" - {failures}",
+            ]
+        )
+    return "\n".join(summary_lines)
+
+
+# ---------------------------------------------------------------------------
+# Interface gráfica
+# ---------------------------------------------------------------------------
+
+
+def open_folder(path: Path) -> None:
+    """Abre a pasta ``path`` utilizando o explorador de arquivos do sistema."""
+    if sys.platform == "win32":
+        os.startfile(path)  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.run(["open", str(path)], check=False)
+    else:
+        subprocess.run(["xdg-open", str(path)], check=False)
+
+
+def main_logic(img_dir: Path, loading_window: Toplevel, root: tk.Tk) -> None:
+    try:
+        log("=" * 50)
+        log("INICIANDO NOVO PROCESSAMENTO")
+        log(f"Pasta de imagens selecionada: {img_dir}")
+
+        files = read_images(img_dir)
+        total_images = len(files)
+
+        if not files:
+            log("Nenhuma imagem encontrada. Encerrando.")
+            messagebox.showinfo("Finalizado", f"Nenhuma imagem encontrada na pasta:\n{img_dir}")
+            return
+
+        log(f"{total_images} imagens encontradas.")
+        log("Extraindo chaves via QR Code...")
+
+        keys, results = extract_keys_from_images(files)
+        write_extraction_report(results)
+
+        if not keys:
+            log("Nenhuma chave foi extraída. Encerrando.")
+            messagebox.showinfo("Finalizado", "Nenhuma chave de acesso foi encontrada nas imagens.")
+            return
+
+        (OUT_DIR / "chaves.txt").write_text("\n".join(keys), encoding="utf-8")
+
+        df = scrape_with_playwright(keys, headless=False)
+        df.to_excel(OUT_XLSX, index=False)
+
+        total_value = sum_invoice_values(df)
+        log(f"Planilha gerada com {len(df)} registros em: {OUT_XLSX}")
+        log(f"PDFs salvos em: {PDF_DIR}")
+        log(f"Valor total processado: {format_currency_br(total_value)}")
+        log("PROCESSO FINALIZADO COM SUCESSO!")
+        log("=" * 50 + "\n")
+
+        failed_images = [result.file_name for result in results if not result.succeeded]
+        message = build_summary_message(total_images, len(df), total_value, failed_images)
+        messagebox.showinfo("Sucesso!", message)
+
+    except Exception as exc:  # pylint: disable=broad-except
+        log("\n" + "=" * 20 + " ERRO CRÍTICO " + "=" * 20)
+        log(f"Ocorreu um erro inesperado: {exc}")
+        log(traceback.format_exc())
+        log("=" * 50 + "\n")
+        messagebox.showerror(
+            "Erro Inesperado",
+            "Ocorreu um erro e o programa precisou ser interrompido.\n\n"
+            f"Detalhes: {exc}\n\n"
+            "Por favor, verifique o arquivo 'log_de_processamento.txt' para mais informações.",
+        )
+    finally:
+        loading_window.destroy()
+        open_folder(OUT_DIR)
+        root.quit()
+
+
+def main() -> None:
+    root = tk.Tk()
+    root.withdraw()
+
+    img_dir_path = filedialog.askdirectory(title="Em que pasta estão suas NFs?")
+    if not img_dir_path:
+        print("Nenhuma pasta selecionada. O programa será encerrado.")
+        return
+
+    img_dir = Path(img_dir_path)
+
+    loading_window = Toplevel(root)
+    loading_window.title("Aguarde...")
+    loading_window.geometry("400x100")
+    loading_window.resizable(False, False)
+    loading_window.update_idletasks()
+    pos_x = (loading_window.winfo_screenwidth() // 2) - (loading_window.winfo_width() // 2)
+    pos_y = (loading_window.winfo_screenheight() // 2) - (loading_window.winfo_height() // 2)
+    loading_window.geometry(f"+{pos_x}+{pos_y}")
+
+    Label(
+        loading_window,
+        text="O Sandrinho está trabalhando.\nQuando estiver tudo pronto, eu te aviso 😉",
+        font=("Helvetica", 12),
+        pady=20,
+    ).pack()
+    loading_window.lift()
+    loading_window.focus_force()
+
+    processing_thread = threading.Thread(target=main_logic, args=(img_dir, loading_window, root))
+    processing_thread.start()
+
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    if LOG_FILE.exists() and LOG_FILE.stat().st_size > 1_000_000:
+        LOG_FILE.unlink()
+    main()
